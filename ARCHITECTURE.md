@@ -6,14 +6,100 @@ EtymoloTree has two parts and no build step or third-party dependencies:
 | ---- | ---- |
 | [index.html](index.html) | The whole web app: markup, CSS and JavaScript in one file. |
 | [lexvo_local.py](lexvo_local.py) | Optional local helper (Python 3 standard library only). It serves the app and forwards result-page requests to lexvo.com. |
+| [worker/](worker/) | Cloudflare Worker doing the same forwarding for the GitHub Pages copy of the app. |
 | [assets/](assets/) | Favicon and README screenshots. |
 
 ```text
 Browser (index.html)
  ├─ language list ──fetch (https)──▶ raw.githubusercontent.com  (Lexvo RDF dump, once, then cached)
- └─ word lookup ────fetch /info/…──▶ lexvo_local.py ──http──▶ www.lexvo.com/info/<lang>/<word>
-                    (or, without the helper: <iframe> / new tab to lexvo.com)
+ └─ word lookup ────fetch /info/…──▶ lexvo_local.py (local) ──http──▶ www.lexvo.com/info/<lang>/<word>
+                                 or Cloudflare Worker (GitHub Pages)
+                    (or, without either: <iframe> / new tab to lexvo.com)
 ```
+
+## Setup
+
+There is nothing to build or install for the app itself. Pick one of the two setups below.
+
+### Local setup (Python server)
+
+Requirements: Python 3.7 or newer, a current browser (Chrome/Edge 123+, Firefox 120+, Safari 17.5+, for CSS `light-dark()`), and an internet connection.
+
+1. Get the code:
+
+   ```sh
+   git clone https://github.com/CCernusca/etymolotree.git
+   cd etymolotree
+   ```
+
+2. Start the helper:
+
+   ```sh
+   python lexvo_local.py          # Windows: py lexvo_local.py; macOS/Linux: python3 lexvo_local.py
+   python lexvo_local.py 8080     # optional: another port (default 8000)
+   ```
+
+   It prints `EtymoloTree is running at http://localhost:8000/` and opens that address in the default browser. If the port is taken, it exits with a suggestion to try the next one.
+
+3. On the first visit, the browser downloads the Lexvo dump (about 6.5 MB) and builds the language list; the count under *Language* shows progress. The list is then cached in the browser, so later visits start immediately. English is usable during the build.
+
+4. Stop the server with Ctrl+C.
+
+Always use the `http://localhost:<port>/` address. Opening `index.html` directly (`file://`) works, but results are only shown as the embedded lexvo.com page, not as a table.
+
+### Cloud setup (GitHub Pages + Cloudflare Worker)
+
+GitHub Pages hosts `index.html` and `assets/`. The Cloudflare Worker replaces the Python helper for word lookups.
+
+Requirements: the repository on GitHub, a free [Cloudflare account](https://dash.cloudflare.com/sign-up), and Node.js (current LTS) for the `npx wrangler` command.
+
+1. **Set the allowed origin.** In [worker/worker.js](worker/worker.js), `ALLOWED_ORIGINS` must contain the address the site will be served from, as an origin only: scheme and host, no path and no trailing slash. For a Pages project site, that is `https://<github-user>.github.io` (currently `https://ccernusca.github.io`). If you add a custom domain later, add it here too.
+
+2. **Deploy the Worker:**
+
+   ```sh
+   cd worker
+   npx wrangler login     # opens the browser to authorise Wrangler with your Cloudflare account
+   npx wrangler deploy
+   ```
+
+   On the first deploy, Cloudflare may ask you to choose a `workers.dev` subdomain for the account. The command prints the Worker's address, for example `https://etymolotree-proxy.<subdomain>.workers.dev`.
+
+3. **Check the Worker** (optional):
+
+   ```sh
+   curl -i https://etymolotree-proxy.<subdomain>.workers.dev/info/eng/Spain
+   ```
+
+   Expect `HTTP 200`, an `X-Lexvo-Local: 1` header and lexvo.com's HTML. A request with `-H "Origin: https://example.com"` should get `403`.
+
+4. **Point the page at the Worker.** In [index.html](index.html), set the `WORKER` constant (in the "Results" part of the script) to the address from step 2, with no trailing slash:
+
+   ```js
+   const WORKER = 'https://etymolotree-proxy.<subdomain>.workers.dev';
+   ```
+
+5. **Commit and push** the changes to the `main` branch.
+
+6. **Enable GitHub Pages.** In the repository on GitHub, go to *Settings → Pages*. Under *Build and deployment*, set *Source* to *Deploy from a branch*, choose `main` and `/ (root)`, then *Save*. The first deployment takes a minute or two; its progress is shown under the *Actions* tab. The site is then live at `https://<github-user>.github.io/etymolotree/`.
+
+7. **Test in the browser.** Open the site and search for a word (e.g. "Spain", English). The results should appear as a table. In the browser's developer tools, the *Network* tab should show a request to the `workers.dev` address with status 200.
+
+Updating later:
+
+- Changes to `index.html` or `assets/`: commit and push; Pages redeploys automatically.
+- Changes to `worker/worker.js`: run `npx wrangler deploy` in `worker/` again. Pushing alone does not update the Worker.
+
+Troubleshooting:
+
+| Symptom | Cause |
+| ------- | ----- |
+| Each search opens lexvo.com in a new tab | `WORKER` is still empty, or the deployed `index.html` is an older version. |
+| "the lookup service could not be reached" | The Worker is not deployed or its address is wrong, or the site's origin is missing from `ALLOWED_ORIGINS` (the 403 reply has no CORS header, so the browser reports a network error). |
+| The language list does not load | No access to `raw.githubusercontent.com`. Retry with *Rebuild language list* in the footer. |
+| The favicon is missing after an update | The browser cached the old one. Hard-reload, or change the `?` query on the icon link in `index.html`. |
+
+The free Workers plan allows 100,000 requests per day, and the Worker's one-day cache means repeat lookups of the same word do not reach lexvo.com.
 
 ## Running modes
 
@@ -24,9 +110,12 @@ The app works out how it is being served from `location.protocol` and a response
 | `http://localhost:<port>/` through `lexvo_local.py` (recommended) | Result pages are fetched through the helper, parsed, and shown as a native table. |
 | `http://` from some other server | `fetch` is tried. The response has no `X-Lexvo-Local` header, so the app falls back to showing lexvo.com in an `<iframe>`. |
 | `file://` (index.html opened directly) | The fetch is skipped and the iframe fallback is used. |
-| `https://` (e.g. static hosting) | lexvo.com is http only, so browsers block both fetching and embedding it (mixed content). The result opens in a new tab instead. |
+| `https://` (GitHub Pages) with `WORKER` set | Result pages are fetched through the Cloudflare Worker, parsed and shown as a table. If no table is found or the Worker is unreachable, only the "Open on lexvo.com" link is offered, since an http page cannot be embedded in an https one. |
+| `https://` with `WORKER` empty | lexvo.com is http only, so browsers block both fetching and embedding it (mixed content). The result opens in a new tab instead. |
 
-Browsers' same-origin policy is the reason the helper exists: a page cannot read another site's HTML unless that site allows it, and lexvo.com does not. The helper makes the request server-side and returns the page from the app's own origin.
+Browsers' same-origin policy is the reason a proxy is needed: a page cannot read another site's HTML unless that site allows it, and lexvo.com does not. The proxy makes the request server-side and returns the page either from the app's own origin (local helper) or with CORS headers (Worker).
+
+The proxy is chosen by the `PROXY` constant in `index.html`: `''` (same origin) on `http:`, the `WORKER` URL on `https:`, and `null` (no proxy) otherwise.
 
 ## Local helper (`lexvo_local.py`)
 
@@ -39,6 +128,17 @@ Browsers' same-origin policy is the reason the helper exists: a page cannot read
   - Everything else returns `404 Not found`. Other files under `assets/` (the README screenshots) are not served.
 - Errors: an HTTP error from lexvo.com is passed through with its status code (for example 404 for an unknown word). A network failure or timeout returns `502` with the error text.
 - Every response carries the header `X-Lexvo-Local: 1`. The page uses it to tell that the helper (and not some other server) answered.
+
+## Cloudflare Worker (`worker/`)
+
+[worker/worker.js](worker/worker.js) is a module Worker with the same contract as the local helper, so `index.html` treats both alike:
+
+- Only `GET /info/<lang>/<word>` (same regex, no query string) is forwarded to `http://www.lexvo.com`. Everything else returns 404, so the Worker cannot be used as a general-purpose proxy.
+- CORS: requests whose `Origin` is not in `ALLOWED_ORIGINS` (`https://ccernusca.github.io`) get 403. Allowed origins get `Access-Control-Allow-Origin` and `Access-Control-Expose-Headers: X-Lexvo-Local`, so the page can read the marker header. Requests without an `Origin` (curl) are served, but browsers on other sites cannot read the responses. `OPTIONS` preflights are answered, although the page's plain GET does not need one.
+- Upstream responses are cached at Cloudflare's edge for a day (`cf.cacheTtl`), to keep load on lexvo.com low.
+- Status mapping matches the helper: upstream errors pass their status code through, and network failures and timeouts (30 s) return 502. Every response carries `X-Lexvo-Local: 1`.
+
+It is deployed with Wrangler using [worker/wrangler.toml](worker/wrangler.toml); see *Cloud setup* under [Setup](#setup).
 
 ## Language list
 
@@ -133,4 +233,5 @@ If no rows are found (unexpected page layout) or the helper is not running, the 
 - Depends on lexvo.com's HTML structure and availability; the parser is heuristic.
 - The language list comes from the 2013 Lexvo dump and a third-party mirror.
 - No etymology tree view yet: results are shown as a flat relation table. The tree representation described in the README is future work.
-- Full functionality (native table, in-app navigation) requires `lexvo_local.py`. Static https hosting can only open results in new tabs.
+- Full functionality (native table, in-app navigation) requires a proxy: `lexvo_local.py` locally, or the deployed Worker on GitHub Pages. Without one, results open in an iframe (http) or a new tab (https).
+- lexvo.com answers 200 with a page that has no results table for unknown words, so "no entry" is reported as "no results table found".

@@ -183,11 +183,17 @@ footer { margin-top: 3rem; }
 
   // ---- Results ----
 
-  // Fetches a result page through lexvo_local.py. Returns null if the helper is not running.
+  // Where result pages are fetched from: lexvo_local.py when it serves this page (same origin),
+  // the Cloudflare Worker in worker/ when the page is served over https (GitHub Pages).
+  // null means no proxy is available, e.g. for file:// pages or before WORKER is filled in.
+  const WORKER = 'https://etymolotree-proxy.ccern.workers.dev';   // e.g. 'https://etymolotree-proxy.<account>.workers.dev', set after `wrangler deploy`
+  const PROXY = location.protocol === 'http:' ? '' : location.protocol === 'https:' && WORKER ? WORKER : null;
+
+  // Fetches a result page through the proxy. Returns null if no proxy answered.
   async function fetchPage(path) {
-    if (location.protocol !== 'http:') return null;
+    if (PROXY === null) return null;
     let response;
-    try { response = await fetch(path, { signal: AbortSignal.timeout(40000) }); } catch { return null; }
+    try { response = await fetch(PROXY + path, { signal: AbortSignal.timeout(40000) }); } catch { return null; }
     if (!response.headers.has('X-Lexvo-Local')) return null;
     if (response.status === 404) return { missing: true };
     if (!response.ok) return { error: response.status === 502 ? 'lexvo.com could not be reached.' : `lexvo.com answered with error ${response.status}.` };
@@ -279,7 +285,8 @@ footer { margin-top: 3rem; }
     $('frame').hidden = true;
 
     // lexvo.com is http only, and browsers refuse to embed http pages in an https page.
-    if (location.protocol === 'https:') {
+    const https = location.protocol === 'https:';
+    if (https && PROXY === null) {
       say(`${name}: opened in a new tab.`);
       window.open(url, '_blank', 'noopener');
       return;
@@ -293,6 +300,10 @@ footer { margin-top: 3rem; }
     if (page?.rows.length) {
       say(`${name}.`);
       showTable(page.rows, url);
+    } else if (https) {
+      // The original page cannot be embedded here, so only the link is offered.
+      say(page ? `${name}: no results table found. Check the spelling, capitals and language.`
+               : `${name}: the lookup service could not be reached.`);
     } else {
       // No helper, or an unexpected page: show the original page instead.
       say(page ? `${name}: no results table found, so this is the original page. Check the spelling, capitals and language.`
