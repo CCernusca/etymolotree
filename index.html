@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EtymoloTree</title>
+<link rel="icon" type="image/svg+xml" href="assets/favicon.svg?">
+<style>
+:root { color-scheme: light dark; --bg: light-dark(#fff, #14181d); --ink: light-dark(#17202a, #e8ecf0);
+  --soft: light-dark(#56616d, #a3afbb); --line: light-dark(#8a95a1, #66727e); --go: light-dark(#0b5cad, #8ec5ff); --on: light-dark(#fff, #0c1a28); }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.5 system-ui, sans-serif; }
+main { max-width: 46rem; margin: 0 auto; padding: 2.5rem 1.25rem; }
+h1 { font-size: 2rem; line-height: 1.1; margin: 0 0 1.75rem; }
+label { display: block; font-weight: 600; margin: 1.25rem 0 .35rem; }
+input, select, button { width: 100%; min-height: 48px; font: inherit; border-radius: 6px; }
+input, select { padding: .5rem .75rem; border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
+button { margin-top: 1.5rem; border: 0; background: var(--go); color: var(--on); font-weight: 600; cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 3px solid var(--go); outline-offset: 2px; }
+small, footer { color: var(--soft); font-size: .875rem; }
+a { color: var(--go); overflow-wrap: anywhere; }
+#table table { width: 100%; border-collapse: collapse; }
+#table th, #table td { padding: .45rem .75rem .45rem 0; border-bottom: 1px solid color-mix(in srgb, var(--line) 45%, transparent); text-align: start; vertical-align: top; overflow-wrap: anywhere; }
+#table th { width: 42%; font-weight: 400; color: var(--soft); }
+#frame { display: block; width: 100%; height: 75vh; border: 1px solid var(--line); border-radius: 6px; background: #fff; color-scheme: light; }
+#frame[hidden] { display: none; }
+footer { margin-top: 3rem; }
+#rebuild { display: inline; width: auto; min-height: 0; margin: 0; padding: .35rem 0; background: none; color: var(--go); font: inherit; text-decoration: underline; }
+</style>
+</head>
+<body>
+<main>
+  <h1>EtymoloTree</h1>
+  <form id="form">
+    <label for="word">Word</label>
+    <input id="word" required autofocus autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="search" aria-describedby="case">
+    <small id="case">Case matters: “polish” and “Polish” are different entries.</small>
+
+    <label for="filter">Find a language</label>
+    <input id="filter" type="search" autocomplete="off" placeholder="Name or code, e.g. German or deu">
+
+    <label for="lang">Language</label>
+    <select id="lang" aria-describedby="count"></select>
+    <small id="count" role="status"></small>
+
+    <button id="go">Search</button>
+  </form>
+  <p id="result" role="status"></p>
+  <div id="table"></div>
+  <iframe id="frame" title="Lexvo results" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" hidden></iframe>
+  <footer>Looks words up on <a href="http://www.lexvo.com/">lexvo.com</a>. Language list compiled from
+    <a href="http://www.lexvo.org/">Lexvo.org</a> data by Gerard de Melo,
+    <a href="https://creativecommons.org/licenses/by-sa/3.0/">CC BY-SA 3.0</a>.
+    <button id="rebuild" type="button">Rebuild language list</button></footer>
+</main>
+
+<script>
+{
+  const $ = id => document.getElementById(id);
+  const fold = s => s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+
+  // ---- Language list, compiled from Lexvo's RDF data dump (about 6.5 MB compressed) ----
+
+  // The National Library of Finland's copy of Lexvo's latest dump. Lexvo's own server
+  // is http only, so a page served over https could not read it from there.
+  const DUMP = 'https://raw.githubusercontent.com/NatLibFi/Finto-data/master/vocabularies/lexvo/lexvo_2013-02-09.rdf';
+  const CACHE = 'lexvo-languages-v1';
+  const END = '</rdf:Description>';
+
+  const unescapeXml = s => s.replace(/&(?:#x([\da-f]+)|#(\d+)|(lt|gt|quot|apos|amp));/gi, (_, hex, dec, name) =>
+    name ? { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' }[name.toLowerCase()]
+         : String.fromCodePoint(hex ? parseInt(hex, 16) : +dec));
+
+  // Reads the dump as it arrives and returns a Map of ISO 639-3 code -> English names.
+  async function readLabels(onProgress) {
+    const response = await fetch(DUMP);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    const found = new Map();
+    let rest = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      rest += done ? decoder.decode() : decoder.decode(value, { stream: true });
+      const cut = rest.lastIndexOf(END);
+      if (cut >= 0) {
+        for (const block of rest.slice(0, cut).split(END)) {
+          const code = block.match(/<rdf:Description rdf:about="http:\/\/lexvo\.org\/id\/iso639-3\/([^"]+)"/)?.[1];
+          if (!code) continue;
+          if (!found.has(code)) found.set(code, []);
+          for (const m of block.matchAll(/<rdfs:label xml:lang="en">([^<]+)<\/rdfs:label>/g))
+            found.get(code).push(unescapeXml(m[1]));
+        }
+        rest = rest.slice(cut + END.length);
+        onProgress(found.size);
+      }
+      if (done) break;
+    }
+    if (!found.size || !rest.includes('</rdf:RDF>')) throw new Error('Incomplete data');
+    return found;
+  }
+
+  // Picks the everyday name, e.g. "Spanish" from Castilian / Spanish language / Spanish.
+  function mainName(names) {
+    const bare = n => n.replace(/\s*\(.*?\)/g, '');
+    const plain = new Set(names.map(bare));
+    for (const n of names) {                               // "Greek, Modern" -> "Modern Greek"
+      const [, head, tail] = bare(n).match(/^(.*?), (.*)$/) || [];
+      if (head && names.includes(`${tail} ${head}`)) return `${tail} ${head}`;
+    }
+    for (const n of names)                                 // "Spanish language" -> "Spanish"
+      if (n.endsWith(' language') && plain.has(n.slice(0, -9))) return n.slice(0, -9);
+    return (names.find(n => !/[,(]/.test(n)) || names[0]).replace(/ language$/, '');
+  }
+
+  // Returns sorted rows of [code, name, other names].
+  function compile(found) {
+    const key = name => name.normalize('NFD').replace(/[^\p{L}\p{N} ]/gu, '').toLowerCase();
+    return [...found].map(([code, names]) => {
+      const name = names.length ? mainName(names) : code;  // a few codes have no name
+      const other = names.filter(n => n !== name && n !== `${name} language`);
+      return { sort: key(name), row: other.length ? [code, name, other.join('; ')] : [code, name] };
+    }).sort((a, b) => a.sort < b.sort ? -1 : a.sort > b.sort ? 1 : a.row[0] < b.row[0] ? -1 : 1)
+      .map(x => x.row);
+  }
+
+  let languages = [];
+  function useRows(rows) {
+    languages = rows.map(([code, name, other]) => ({
+      code, label: name === code ? code : `${name} (${code})`,
+      names: fold([name, other].filter(Boolean).join('; ')).split('; ')
+    }));
+    fillLanguages();
+  }
+
+  async function buildLanguages() {
+    $('rebuild').disabled = true;
+    try {
+      const rows = compile(await readLabels(n => {
+        $('count').textContent = `Building the language list: ${n.toLocaleString('en')} found so far…`;
+      }));
+      try { localStorage.setItem(CACHE, JSON.stringify(rows)); } catch {}
+      $('filter').disabled = false;
+      useRows(rows);
+    } catch (error) {
+      console.error(error);
+      $('count').textContent = 'The language list could not be downloaded. Check your connection, then tap “Rebuild language list” below.';
+    } finally {
+      $('rebuild').disabled = false;
+    }
+  }
+
+  // ---- Search form ----
+
+  let chosen = 'eng';
+  try { chosen = localStorage.getItem('lexvo-lang') || chosen; } catch {}
+
+  // Best matches first: exact code, exact name, name starts with, anything else.
+  const rank = (l, q) => l.code === q ? 0 : l.names[0] === q ? 1 : l.names.includes(q) ? 2 : l.names[0].startsWith(q) ? 3 : 4;
+
+  function fillLanguages() {
+    const q = fold($('filter').value.trim());
+    const hits = q
+      ? languages.filter(l => l.code === q || l.names.some(n => n.includes(q))).sort((a, b) => rank(a, q) - rank(b, q))
+      : languages;
+    $('lang').replaceChildren(...hits.map(l => new Option(l.label, l.code)));
+    if (!q) $('lang').value = chosen;                     // otherwise the best match is selected
+    if ($('lang').selectedIndex < 0 && hits.length) $('lang').selectedIndex = 0;
+    $('go').disabled = !hits.length;
+    $('count').textContent = hits.length
+      ? `${hits.length.toLocaleString('en')} ${hits.length === 1 ? 'language' : 'languages'}`
+      : 'No language matches. Try another name or code.';
+    if (q && hits.length) chosen = $('lang').value;
+  }
+
+  $('filter').addEventListener('input', fillLanguages);
+  // Enter in the language filter only confirms the filter; it does not search.
+  $('filter').addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); $('lang').focus(); }
+  });
+  $('lang').addEventListener('change', () => { chosen = $('lang').value; });
+
+  // ---- Results ----
+
+  // Fetches a result page through lexvo_local.py. Returns null if the helper is not running.
+  async function fetchPage(path) {
+    if (location.protocol !== 'http:') return null;
+    let response;
+    try { response = await fetch(path, { signal: AbortSignal.timeout(40000) }); } catch { return null; }
+    if (!response.headers.has('X-Lexvo-Local')) return null;
+    if (response.status === 404) return { missing: true };
+    if (!response.ok) return { error: response.status === 502 ? 'lexvo.com could not be reached.' : `lexvo.com answered with error ${response.status}.` };
+    const charset = /charset=["']?([\w-]+)/i.exec(response.headers.get('Content-Type'))?.[1] || 'utf-8';
+    const html = new TextDecoder(charset).decode(await response.arrayBuffer());
+    return { rows: parseResults(html) };
+  }
+
+  const tidy = s => s.replace(/\s+/g, ' ').trim();
+
+  // Finds the results table and returns [relation, [{ text, href }]] rows,
+  // or [] if there is none.
+  function parseResults(html) {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    let best = [];
+    for (const table of doc.querySelectorAll('table')) {
+      if (table.querySelector('table, input')) continue;   // page layout or the search form
+      const rows = [];
+      let relation = '';
+      for (const tr of table.rows) {
+        if (tr.cells.length < 2) continue;
+        relation = tidy(tr.cells[0].textContent).replace(/:$/, '') || relation;
+        const values = [...tr.cells].slice(1).flatMap(cell => {
+          const links = [...cell.querySelectorAll('a[href]')];
+          const whole = tidy(cell.textContent);
+          // Keep links only when they account for the whole cell, so no text is lost.
+          return links.length && tidy(links.map(a => a.textContent).join('')).replace(/\W/g, '').length >= whole.replace(/\W/g, '').length
+            ? links.map(a => ({ text: tidy(a.textContent), href: a.getAttribute('href') }))
+            : [{ text: whole, href: links.length === 1 ? links[0].getAttribute('href') : null }];
+        }).filter(v => v.text);
+        if (relation && values.length) rows.push([relation, values]);
+      }
+      if (rows.length > best.length) best = rows;
+    }
+    return best;
+  }
+
+  function showTable(rows, pageUrl) {
+    const table = document.createElement('table');
+    let previous;
+    for (const [relation, values] of rows) {
+      const tr = table.insertRow();
+      const th = document.createElement('th');
+      th.scope = 'row';
+      th.textContent = relation === previous ? '' : relation;   // name each relation once
+      previous = relation;
+      const td = document.createElement('td');
+      values.forEach(({ text, href }, i) => {
+        if (i) td.append(', ');
+        let url = null;
+        try { url = href && new URL(href.replace(/;jsessionid=[^?#]*/i, ''), pageUrl); } catch {}
+        if (!url && /^https?:\/\/\S+$/.test(text)) url = new URL(text);
+        if (!url || !/^https?:$/.test(url.protocol)) { td.append(text); return; }
+        const a = Object.assign(document.createElement('a'), { href: url.href, textContent: text, target: '_blank', rel: 'noopener' });
+        const entry = /(^|\.)lexvo\.com$/.test(url.hostname) && url.pathname.match(/^\/info\/([^/]+)\/(.+)$/);
+        if (entry) a.addEventListener('click', e => {       // follow word links inside the app
+          if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+          e.preventDefault();
+          openWord(decodeURIComponent(entry[1]), decodeURIComponent(entry[2]));
+        });
+        td.append(a);
+      });
+      tr.append(th, td);
+    }
+    $('table').replaceChildren(table);
+  }
+
+  // Looks up a word reached through a link, keeping the form in step with it.
+  function openWord(code, word) {
+    $('word').value = word;
+    if (languages.some(l => l.code === code)) {
+      chosen = code;
+      $('filter').value = '';
+      fillLanguages();
+    }
+    lookup(code, word);
+  }
+
+  let latest = 0;
+  async function lookup(code, word) {
+    const id = ++latest;
+    const path = `/info/${encodeURIComponent(code)}/${encodeURIComponent(word)}`;
+    const url = `http://www.lexvo.com${path}`;
+    const name = `${word} – ${languages.find(l => l.code === code)?.label || code}`;
+    const link = Object.assign(document.createElement('a'), { href: url, target: '_blank', rel: 'noopener', textContent: 'Open on lexvo.com' });
+    const say = text => $('result').replaceChildren(`${text} `, link);
+
+    $('table').replaceChildren();
+    $('frame').hidden = true;
+
+    // lexvo.com is http only, and browsers refuse to embed http pages in an https page.
+    if (location.protocol === 'https:') {
+      say(`${name}: opened in a new tab.`);
+      window.open(url, '_blank', 'noopener');
+      return;
+    }
+
+    say(`Loading ${name}…`);
+    const page = await fetchPage(path);
+    if (id !== latest) return;                             // a newer search has started
+    if (page?.error) { say(page.error); return; }
+    if (page?.missing) { say(`No entry for ${name}. Check the spelling, capitals and language.`); return; }
+    if (page?.rows.length) {
+      say(`${name}.`);
+      showTable(page.rows, url);
+    } else {
+      // No helper, or an unexpected page: show the original page instead.
+      say(page ? `${name}: no results table found, so this is the original page. Check the spelling, capitals and language.`
+               : `${name}: start lexvo_local.py to see only the results table. This is the original page.`);
+      $('frame').hidden = false;
+      $('frame').src = url;
+    }
+    $('result').scrollIntoView({ block: 'start' });
+  }
+
+  // Runs for both the Search button and Enter in the word field.
+  $('form').addEventListener('submit', e => {
+    e.preventDefault();
+    const word = $('word').value.trim().normalize('NFC');
+    if (!word) { $('word').value = ''; $('word').reportValidity(); return; }
+    try { localStorage.setItem('lexvo-lang', $('lang').value); } catch {}
+    lookup($('lang').value, word);
+  });
+
+  $('rebuild').addEventListener('click', buildLanguages);
+
+  // Use the list saved by an earlier visit, or build it now. English works meanwhile.
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(CACHE)); } catch {}
+  if (saved?.length) useRows(saved);
+  else {
+    useRows([['eng', 'English']]);
+    $('filter').disabled = true;
+    $('count').textContent = 'Building the language list…';
+    buildLanguages();
+  }
+}
+</script>
+</body>
+</html>
